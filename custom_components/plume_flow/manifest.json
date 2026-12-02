@@ -5,14 +5,20 @@
     {
       "service_uuid": "30390100-4e55-4c10-9dce-b654f35fdf99",
       "connectable": true
+    },
+    {
+      "local_name": "FLOW-*",
+      "connectable": true
     }
   ],
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["bluetooth_adapters"],
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
   "documentation": "https://github.com/moohan/flow-bt",
   "integration_type": "device",
   "iot_class": "local_polling",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.1.1"
 }
