@@ -101,26 +101,63 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
         )
         loop = asyncio.get_running_loop()
         live: asyncio.Future[bytes] = loop.create_future()
+        seen: dict[str, int] = {}
+        subscribed: list[str] = []
 
-        def _on_notify(_char, data: bytearray) -> None:
-            _LOGGER.debug("Flow %s notify (%d bytes): %s", self.address, len(data), data.hex())
-            if len(data) == LIVE_PACKET_SIZE and not live.done():
-                live.set_result(bytes(data))
+        def _make_handler(uuid: str):
+            def _on_notify(_char, data: bytearray) -> None:
+                seen[uuid] = seen.get(uuid, 0) + 1
+                _LOGGER.debug(
+                    "Flow %s notify %s (%d bytes): %s",
+                    self.address, uuid, len(data), data.hex(),
+                )
+                if (
+                    uuid == UUID_DATA
+                    and len(data) == LIVE_PACKET_SIZE
+                    and not live.done()
+                ):
+                    live.set_result(bytes(data))
+
+            return _on_notify
 
         try:
+            self._log_gatt(client)
+
             await client.write_gatt_char(UUID_AUTH, AUTH_KEY, response=True)
-            await client.start_notify(UUID_DATA, _on_notify)
+
+            # Subscribe to the data characteristic first, then (debug aid) to
+            # every other notify/indicate characteristic, so nothing is missed.
+            for service in client.services:
+                for char in service.characteristics:
+                    if not {"notify", "indicate"} & set(char.properties):
+                        continue
+                    uuid = char.uuid.lower()
+                    try:
+                        await client.start_notify(char, _make_handler(uuid))
+                        subscribed.append(uuid)
+                    except BleakError as err:
+                        _LOGGER.debug("Flow: subscribe %s failed: %s", uuid, err)
+            if UUID_DATA not in subscribed:
+                raise UpdateFailed(f"Could not subscribe to data characteristic {UUID_DATA}")
 
             packet: bytes | None = None
-            for _ in range(LIVE_ATTEMPTS):
-                await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
+            for attempt in range(LIVE_ATTEMPTS):
+                # flow-bt uses a write-with-response first, then write-without-response
+                # keep-alives; alternate between both.
+                await client.write_gatt_char(
+                    UUID_COMMAND, CMD_ACTIVATE, response=(attempt % 2 == 0)
+                )
                 try:
                     packet = await asyncio.wait_for(asyncio.shield(live), LIVE_WAIT)
                     break
                 except TimeoutError:
                     continue
             if packet is None:
-                raise UpdateFailed("Connected and authenticated, but no live packet arrived")
+                detail = ", ".join(f"{u}: {n}" for u, n in seen.items()) or "none at all"
+                raise UpdateFailed(
+                    "Connected and authenticated, but no live packet arrived "
+                    f"(notifications received: {detail})"
+                )
 
             battery: int | None = None
             try:
@@ -128,11 +165,23 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             except (BleakError, IndexError) as err:
                 _LOGGER.debug("Battery read failed: %s", err)
 
-            try:
-                await client.stop_notify(UUID_DATA)
-            except BleakError:
-                pass
+            for uuid in subscribed:
+                try:
+                    await client.stop_notify(uuid)
+                except BleakError:
+                    pass
         finally:
             await client.disconnect()
 
         return FlowData(packet=packet, battery=battery)
+
+    def _log_gatt(self, client) -> None:
+        if not _LOGGER.isEnabledFor(logging.DEBUG):
+            return
+        for service in client.services:
+            _LOGGER.debug("Flow GATT service %s", service.uuid)
+            for char in service.characteristics:
+                _LOGGER.debug(
+                    "Flow GATT   char %s handle=%s props=%s",
+                    char.uuid, char.handle, ",".join(char.properties),
+                )
