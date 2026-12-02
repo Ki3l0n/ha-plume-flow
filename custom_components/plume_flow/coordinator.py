@@ -25,9 +25,9 @@ from .const import (
     AUTH_KEY,
     CMD_ACTIVATE,
     DOMAIN,
-    LIVE_ATTEMPTS,
     LIVE_PACKET_SIZE,
-    LIVE_WAIT,
+    KEEPALIVE,
+    LIVE_TOTAL,
     PM25_OFFSET,
     UPDATE_INTERVAL,
     UUID_AUTH,
@@ -140,15 +140,16 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             if UUID_DATA not in subscribed:
                 raise UpdateFailed(f"Could not subscribe to data characteristic {UUID_DATA}")
 
+            await self._log_readable(client)
+
+            # Live packets may only be emitted once per measurement cycle, so keep
+            # the stream alive (as flow-bt does) for up to LIVE_TOTAL seconds.
             packet: bytes | None = None
-            for attempt in range(LIVE_ATTEMPTS):
-                # flow-bt uses a write-with-response first, then write-without-response
-                # keep-alives; alternate between both.
-                await client.write_gatt_char(
-                    UUID_COMMAND, CMD_ACTIVATE, response=(attempt % 2 == 0)
-                )
+            deadline = loop.time() + LIVE_TOTAL
+            while loop.time() < deadline:
+                await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
                 try:
-                    packet = await asyncio.wait_for(asyncio.shield(live), LIVE_WAIT)
+                    packet = await asyncio.wait_for(asyncio.shield(live), KEEPALIVE)
                     break
                 except TimeoutError:
                     continue
@@ -174,6 +175,25 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             await client.disconnect()
 
         return FlowData(packet=packet, battery=battery)
+
+    async def _log_readable(self, client) -> None:
+        """Debug aid: log the value of every readable characteristic."""
+        if not _LOGGER.isEnabledFor(logging.DEBUG):
+            return
+        for service in client.services:
+            if service.uuid.lower().startswith("0000fe59"):
+                continue  # Nordic DFU, leave alone
+            for char in service.characteristics:
+                if "read" not in char.properties:
+                    continue
+                try:
+                    value = await client.read_gatt_char(char)
+                    _LOGGER.debug(
+                        "Flow read %s (%d bytes): %s %r",
+                        char.uuid, len(value), bytes(value).hex(), bytes(value),
+                    )
+                except BleakError as err:
+                    _LOGGER.debug("Flow read %s failed: %s", char.uuid, err)
 
     def _log_gatt(self, client) -> None:
         if not _LOGGER.isEnabledFor(logging.DEBUG):

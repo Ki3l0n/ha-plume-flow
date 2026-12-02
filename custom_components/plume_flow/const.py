@@ -21,6 +21,6 @@ PM25_OFFSET = 8
 
 # How often to connect, grab a reading and disconnect (seconds).
 UPDATE_INTERVAL = 300
-# How long to wait for a live packet after each activate command.
-LIVE_WAIT = 6.0
-LIVE_ATTEMPTS = 3
+# Re-send activate every KEEPALIVE s; give up after LIVE_TOTAL s.
+KEEPALIVE = 5.0
+LIVE_TOTAL = 75.0
