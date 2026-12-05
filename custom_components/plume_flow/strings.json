@@ -4,8 +4,10 @@
     "step": {
       "user": {
         "title": "Plume Flow 2",
-        "description": "Pick your Flow, or type its Bluetooth MAC address (find it under Settings → Devices & services → Bluetooth → Advertisement monitor). Close the Flow phone app first: the device accepts only one connection at a time.",
-        "data": { "address": "Device" }
+        "description": "Pick your Flow, or type its Bluetooth MAC address (Settings → Bluetooth → Advertisement monitor). Close the Flow phone app first: the device accepts only one connection at a time.",
+        "data": {
+          "address": "Device"
+        }
       },
       "bluetooth_confirm": {
         "description": "Set up {name}?"
@@ -13,6 +15,25 @@
     },
     "abort": {
       "already_configured": "This Flow is already configured."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "pm25": {
+        "name": "PM2.5"
+      },
+      "pm10": {
+        "name": "PM10"
+      },
+      "pm1": {
+        "name": "PM1"
+      },
+      "no2": {
+        "name": "NO2"
+      },
+      "voc": {
+        "name": "VOC"
+      }
     }
   }
 }

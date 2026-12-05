@@ -1,9 +1,9 @@
-"""Polling coordinator: connect, authenticate, read one live packet, disconnect."""
+"""Polling coordinator: connect, authenticate, read the live registers."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
 import math
@@ -22,51 +22,61 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    ACK_WAIT,
     AUTH_KEY,
     CMD_ACTIVATE,
     DOMAIN,
-    LIVE_PACKET_SIZE,
-    KEEPALIVE,
-    LIVE_TOTAL,
-    PM25_OFFSET,
+    MEAS_FIELDS,
     UPDATE_INTERVAL,
     UUID_AUTH,
     UUID_BATTERY,
     UUID_COMMAND,
-    UUID_DATA,
+    UUID_LIVE_AUX1,
+    UUID_LIVE_AUX3,
+    UUID_LIVE_MEAS,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
+def _floats(data: bytes) -> list[float]:
+    out: list[float] = []
+    for off in range(0, len(data) - 3, 4):
+        (v,) = struct.unpack_from("<f", data, off)
+        out.append(round(v, 2) if not (math.isnan(v) or math.isinf(v)) else 0.0)
+    return out
+
+
+@dataclass
 class FlowData:
-    """One snapshot from the device."""
+    """One snapshot read from the device."""
 
-    packet: bytes
-    battery: int | None
+    meas: list[float] = field(default_factory=list)
+    aux1: list[float] = field(default_factory=list)
+    aux3: list[float] = field(default_factory=list)
+    battery: int | None = None
 
-    @property
-    def pm25(self) -> float | None:
-        (value,) = struct.unpack_from("<f", self.packet, PM25_OFFSET)
-        if math.isnan(value) or math.isinf(value) or value < 0:
-            return None
-        return round(value, 1)
+    def value(self, key: str) -> float | None:
+        idx = MEAS_FIELDS[key]
+        if idx < len(self.meas):
+            v = self.meas[idx]
+            if v >= 0:
+                return v
+        return None
 
-    def candidates(self) -> dict[str, float | int]:
-        """Every plausible field interpretation, to help map the unknown bytes."""
-        out: dict[str, float | int] = {}
-        for off in range(0, LIVE_PACKET_SIZE - 3, 4):
-            (f,) = struct.unpack_from("<f", self.packet, off)
-            if not (math.isnan(f) or math.isinf(f)):
-                out[f"f32_{off:02d}"] = round(f, 3)
-        for off in range(0, LIVE_PACKET_SIZE - 1, 2):
-            out[f"u16_{off:02d}"] = struct.unpack_from("<H", self.packet, off)[0]
-        return out
+    def raw_attributes(self) -> dict[str, float]:
+        attrs: dict[str, float] = {}
+        for i, v in enumerate(self.meas):
+            attrs[f"meas_{i}"] = v
+        for i, v in enumerate(self.aux1):
+            attrs[f"aux1_{i}"] = v
+        for i, v in enumerate(self.aux3):
+            attrs[f"aux3_{i}"] = v
+        return attrs
 
 
 class FlowCoordinator(DataUpdateCoordinator[FlowData]):
-    """Fetch data from a Flow 2 over any connectable adapter or ESPHome proxy."""
+    """Read the Flow 2 over any connectable adapter or ESPHome proxy."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, address: str) -> None:
         super().__init__(
@@ -100,65 +110,29 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             max_attempts=3,
         )
         loop = asyncio.get_running_loop()
-        live: asyncio.Future[bytes] = loop.create_future()
-        seen: dict[str, int] = {}
-        subscribed: list[str] = []
+        ack: asyncio.Future[bytes] = loop.create_future()
 
-        def _make_handler(uuid: str):
-            def _on_notify(_char, data: bytearray) -> None:
-                seen[uuid] = seen.get(uuid, 0) + 1
-                _LOGGER.debug(
-                    "Flow %s notify %s (%d bytes): %s",
-                    self.address, uuid, len(data), data.hex(),
-                )
-                if (
-                    uuid == UUID_DATA
-                    and len(data) == LIVE_PACKET_SIZE
-                    and not live.done()
-                ):
-                    live.set_result(bytes(data))
-
-            return _on_notify
+        def _on_ack(_char, data: bytearray) -> None:
+            _LOGGER.debug("Flow %s command ack: %s", self.address, data.hex())
+            if not ack.done():
+                ack.set_result(bytes(data))
 
         try:
-            self._log_gatt(client)
-
             await client.write_gatt_char(UUID_AUTH, AUTH_KEY, response=True)
 
-            # Subscribe to the data characteristic first, then (debug aid) to
-            # every other notify/indicate characteristic, so nothing is missed.
-            for service in client.services:
-                for char in service.characteristics:
-                    if not {"notify", "indicate"} & set(char.properties):
-                        continue
-                    uuid = char.uuid.lower()
-                    try:
-                        await client.start_notify(char, _make_handler(uuid))
-                        subscribed.append(uuid)
-                    except BleakError as err:
-                        _LOGGER.debug("Flow: subscribe %s failed: %s", uuid, err)
-            if UUID_DATA not in subscribed:
-                raise UpdateFailed(f"Could not subscribe to data characteristic {UUID_DATA}")
-
-            await self._log_readable(client)
-
-            # Live packets may only be emitted once per measurement cycle, so keep
-            # the stream alive (as flow-bt does) for up to LIVE_TOTAL seconds.
-            packet: bytes | None = None
-            deadline = loop.time() + LIVE_TOTAL
-            while loop.time() < deadline:
+            # Ask the device to refresh its registers. It replies on the same
+            # characteristic via indicate; wait for that before reading.
+            try:
+                await client.start_notify(UUID_COMMAND, _on_ack)
                 await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
-                try:
-                    packet = await asyncio.wait_for(asyncio.shield(live), KEEPALIVE)
-                    break
-                except TimeoutError:
-                    continue
-            if packet is None:
-                detail = ", ".join(f"{u}: {n}" for u, n in seen.items()) or "none at all"
-                raise UpdateFailed(
-                    "Connected and authenticated, but no live packet arrived "
-                    f"(notifications received: {detail})"
-                )
+                await asyncio.wait_for(ack, ACK_WAIT)
+            except (BleakError, TimeoutError) as err:
+                _LOGGER.debug("Flow activate step skipped/failed: %s", err)
+
+            meas = _floats(await client.read_gatt_char(UUID_LIVE_MEAS))
+            aux1 = _floats(await client.read_gatt_char(UUID_LIVE_AUX1))
+            aux3 = _floats(await client.read_gatt_char(UUID_LIVE_AUX3))
+            _LOGGER.debug("Flow meas=%s aux1=%s aux3=%s", meas, aux1, aux3)
 
             battery: int | None = None
             try:
@@ -166,42 +140,14 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             except (BleakError, IndexError) as err:
                 _LOGGER.debug("Battery read failed: %s", err)
 
-            for uuid in subscribed:
-                try:
-                    await client.stop_notify(uuid)
-                except BleakError:
-                    pass
+            try:
+                await client.stop_notify(UUID_COMMAND)
+            except BleakError:
+                pass
         finally:
             await client.disconnect()
 
-        return FlowData(packet=packet, battery=battery)
+        if not any(meas):
+            raise UpdateFailed("Read the device but all live values were zero")
 
-    async def _log_readable(self, client) -> None:
-        """Debug aid: log the value of every readable characteristic."""
-        if not _LOGGER.isEnabledFor(logging.DEBUG):
-            return
-        for service in client.services:
-            if service.uuid.lower().startswith("0000fe59"):
-                continue  # Nordic DFU, leave alone
-            for char in service.characteristics:
-                if "read" not in char.properties:
-                    continue
-                try:
-                    value = await client.read_gatt_char(char)
-                    _LOGGER.debug(
-                        "Flow read %s (%d bytes): %s %r",
-                        char.uuid, len(value), bytes(value).hex(), bytes(value),
-                    )
-                except BleakError as err:
-                    _LOGGER.debug("Flow read %s failed: %s", char.uuid, err)
-
-    def _log_gatt(self, client) -> None:
-        if not _LOGGER.isEnabledFor(logging.DEBUG):
-            return
-        for service in client.services:
-            _LOGGER.debug("Flow GATT service %s", service.uuid)
-            for char in service.characteristics:
-                _LOGGER.debug(
-                    "Flow GATT   char %s handle=%s props=%s",
-                    char.uuid, char.handle, ",".join(char.properties),
-                )
+        return FlowData(meas=meas, aux1=aux1, aux3=aux3, battery=battery)
