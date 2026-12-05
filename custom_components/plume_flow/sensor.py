@@ -42,7 +42,7 @@ SENSORS: tuple[FlowSensor, ...] = (
         device_class=SensorDeviceClass.PM25,
         native_unit_of_measurement=UG,
         state_class=SensorStateClass.MEASUREMENT,
-        getter=lambda d: d.value("pm25"),
+        getter=lambda d: d.pollutant("pm25"),
     ),
     FlowSensor(
         key="pm10",
@@ -50,15 +50,7 @@ SENSORS: tuple[FlowSensor, ...] = (
         device_class=SensorDeviceClass.PM10,
         native_unit_of_measurement=UG,
         state_class=SensorStateClass.MEASUREMENT,
-        getter=lambda d: d.value("pm10"),
-    ),
-    FlowSensor(
-        key="pm1",
-        translation_key="pm1",
-        device_class=SensorDeviceClass.PM1,
-        native_unit_of_measurement=UG,
-        state_class=SensorStateClass.MEASUREMENT,
-        getter=lambda d: d.value("pm1"),
+        getter=lambda d: d.pollutant("pm10"),
     ),
     FlowSensor(
         key="no2",
@@ -66,7 +58,7 @@ SENSORS: tuple[FlowSensor, ...] = (
         device_class=SensorDeviceClass.NITROGEN_DIOXIDE,
         native_unit_of_measurement=UG,
         state_class=SensorStateClass.MEASUREMENT,
-        getter=lambda d: d.value("no2"),
+        getter=lambda d: d.pollutant("no2"),
     ),
     FlowSensor(
         key="voc",
@@ -74,7 +66,7 @@ SENSORS: tuple[FlowSensor, ...] = (
         device_class=SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS,
         native_unit_of_measurement=UG,
         state_class=SensorStateClass.MEASUREMENT,
-        getter=lambda d: d.value("voc"),
+        getter=lambda d: d.pollutant("voc"),
     ),
     FlowSensor(
         key="battery",
@@ -141,7 +133,7 @@ class FlowRawSensor(CoordinatorEntity[FlowCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> str:
-        return ",".join(str(v) for v in self.coordinator.data.meas)
+        return ",".join(f"{c}:{v}" for c,v in sorted(self.coordinator.data.channels.items()))
 
     @property
     def extra_state_attributes(self) -> dict[str, float]:

@@ -27,3 +27,25 @@ then go to Settings → Devices & services → Add integration → **Plume Flow 
 - If the device is not listed, find its MAC under Settings → Bluetooth →
   Advertisement monitor, and enter it manually.
 - Debug logs: `logger: logs: custom_components.plume_flow: debug` prints every notification.
+
+
+## How readings work (firmware v310)
+
+The device does not expose a simple live packet. It keeps a per-minute log,
+unlocked with a static key, that the official app streams. This integration
+replicates the app's command sequence (activate, prepare, read first page),
+reads only the newest record, and decodes its raw channels:
+
+| channel | pollutant |
+|---|---|
+| 1 | NO2 |
+| 2 | PM2.5 |
+| 3 | VOC |
+| 4 | PM10 |
+
+The app shows **calibrated** values, and that calibration is not in the
+Bluetooth data. `calibration.py` applies a linear fit per pollutant to
+approximate it. The shipped fit is from a single reading and is provisional;
+collect more `(channel, app value)` pairs across different pollution levels
+and refit for accuracy. The **Raw channels** diagnostic sensor exposes the
+unprocessed values as attributes.

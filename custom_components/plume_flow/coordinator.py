@@ -1,4 +1,4 @@
-"""Polling coordinator: connect, authenticate, read the live registers."""
+"""Polling coordinator: pull the newest record from the device log stream."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
-import math
 import struct
 
 from bleak.backends.device import BLEDevice
@@ -21,62 +20,84 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .calibration import CALIBRATION
 from .const import (
     ACK_WAIT,
     AUTH_KEY,
     CMD_ACTIVATE,
+    CMD_PREPARE,
+    CMD_READ_PAGE,
     DOMAIN,
-    MEAS_FIELDS,
+    IDLE_GAP,
+    PAGE_TIMEOUT,
+    RECORD_CHANNELS,
+    TS_MAX,
+    TS_MIN,
     UPDATE_INTERVAL,
     UUID_AUTH,
     UUID_BATTERY,
     UUID_COMMAND,
-    UUID_LIVE_AUX1,
-    UUID_LIVE_AUX3,
-    UUID_LIVE_MEAS,
+    UUID_DATA,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+# Channels that make a per-minute record "complete" enough to use.
+_MAIN = (1, 2, 3, 4)
 
-def _floats(data: bytes) -> list[float]:
-    out: list[float] = []
-    for off in range(0, len(data) - 3, 4):
-        (v,) = struct.unpack_from("<f", data, off)
-        out.append(round(v, 2) if not (math.isnan(v) or math.isinf(v)) else 0.0)
-    return out
+
+def parse_records(buf: bytes) -> dict[int, dict[int, float]]:
+    """Decode the log byte stream into {timestamp: {channel: value}}."""
+    recs: dict[int, dict[int, float]] = {}
+    i, n = 0, len(buf)
+    while i + 9 <= n:
+        chan = buf[i]
+        if chan in RECORD_CHANNELS:
+            ts = struct.unpack_from("<I", buf, i + 1)[0]
+            if TS_MIN <= ts <= TS_MAX:
+                (val,) = struct.unpack_from("<f", buf, i + 5)
+                if val == val and abs(val) < 1e6:  # not NaN/inf, sane range
+                    recs.setdefault(ts, {})[chan] = round(val, 2)
+        i += 1
+    return recs
+
+
+def newest_record(buf: bytes) -> tuple[int, dict[int, float]] | None:
+    recs = parse_records(buf)
+    if not recs:
+        return None
+    for ts in sorted(recs, reverse=True):
+        if all(c in recs[ts] for c in _MAIN):
+            return ts, recs[ts]
+    ts = max(recs)
+    return ts, recs[ts]
 
 
 @dataclass
 class FlowData:
-    """One snapshot read from the device."""
+    """Latest decoded snapshot."""
 
-    meas: list[float] = field(default_factory=list)
-    aux1: list[float] = field(default_factory=list)
-    aux3: list[float] = field(default_factory=list)
+    channels: dict[int, float] = field(default_factory=dict)
+    device_ts: int | None = None
     battery: int | None = None
 
-    def value(self, key: str) -> float | None:
-        idx = MEAS_FIELDS[key]
-        if idx < len(self.meas):
-            v = self.meas[idx]
-            if v >= 0:
-                return v
-        return None
+    def pollutant(self, key: str) -> float | None:
+        cal = CALIBRATION.get(key)
+        if cal is None:
+            return None
+        return cal.apply(self.channels)
 
-    def raw_attributes(self) -> dict[str, float]:
-        attrs: dict[str, float] = {}
-        for i, v in enumerate(self.meas):
-            attrs[f"meas_{i}"] = v
-        for i, v in enumerate(self.aux1):
-            attrs[f"aux1_{i}"] = v
-        for i, v in enumerate(self.aux3):
-            attrs[f"aux3_{i}"] = v
+    def raw_attributes(self) -> dict[str, float | int]:
+        attrs: dict[str, float | int] = {
+            f"channel_{c}": v for c, v in sorted(self.channels.items())
+        }
+        if self.device_ts is not None:
+            attrs["device_timestamp"] = self.device_ts
         return attrs
 
 
 class FlowCoordinator(DataUpdateCoordinator[FlowData]):
-    """Read the Flow 2 over any connectable adapter or ESPHome proxy."""
+    """Pull the latest measurement from a Flow 2 over BLE / an ESPHome proxy."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, address: str) -> None:
         super().__init__(
@@ -110,29 +131,41 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             max_attempts=3,
         )
         loop = asyncio.get_running_loop()
-        ack: asyncio.Future[bytes] = loop.create_future()
+        acks: asyncio.Queue[bytes] = asyncio.Queue()
+        chunks: list[bytes] = []
+        last_data = loop.time()
 
-        def _on_ack(_char, data: bytearray) -> None:
-            _LOGGER.debug("Flow %s command ack: %s", self.address, data.hex())
-            if not ack.done():
-                ack.set_result(bytes(data))
+        def on_cmd(_char, data: bytearray) -> None:
+            acks.put_nowait(bytes(data))
+
+        def on_data(_char, data: bytearray) -> None:
+            nonlocal last_data
+            chunks.append(bytes(data))
+            last_data = loop.time()
+
+        async def wait_ack() -> None:
+            try:
+                data = await asyncio.wait_for(acks.get(), ACK_WAIT)
+                _LOGGER.debug("Flow ack: %s", data.hex())
+            except TimeoutError:
+                _LOGGER.debug("Flow: no ack (continuing)")
 
         try:
             await client.write_gatt_char(UUID_AUTH, AUTH_KEY, response=True)
+            await client.start_notify(UUID_COMMAND, on_cmd)
+            await client.start_notify(UUID_DATA, on_data)
 
-            # Ask the device to refresh its registers. It replies on the same
-            # characteristic via indicate; wait for that before reading.
-            try:
-                await client.start_notify(UUID_COMMAND, _on_ack)
-                await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
-                await asyncio.wait_for(ack, ACK_WAIT)
-            except (BleakError, TimeoutError) as err:
-                _LOGGER.debug("Flow activate step skipped/failed: %s", err)
+            await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
+            await wait_ack()
+            await client.write_gatt_char(UUID_COMMAND, CMD_PREPARE, response=True)
+            await wait_ack()
+            await client.write_gatt_char(UUID_COMMAND, CMD_READ_PAGE, response=True)
 
-            meas = _floats(await client.read_gatt_char(UUID_LIVE_MEAS))
-            aux1 = _floats(await client.read_gatt_char(UUID_LIVE_AUX1))
-            aux3 = _floats(await client.read_gatt_char(UUID_LIVE_AUX3))
-            _LOGGER.debug("Flow meas=%s aux1=%s aux3=%s", meas, aux1, aux3)
+            deadline = loop.time() + PAGE_TIMEOUT
+            while loop.time() < deadline:
+                await asyncio.sleep(0.3)
+                if chunks and (loop.time() - last_data) > IDLE_GAP:
+                    break
 
             battery: int | None = None
             try:
@@ -140,14 +173,22 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             except (BleakError, IndexError) as err:
                 _LOGGER.debug("Battery read failed: %s", err)
 
-            try:
-                await client.stop_notify(UUID_COMMAND)
-            except BleakError:
-                pass
+            for uuid in (UUID_DATA, UUID_COMMAND):
+                try:
+                    await client.stop_notify(uuid)
+                except BleakError:
+                    pass
         finally:
             await client.disconnect()
 
-        if not any(meas):
-            raise UpdateFailed("Read the device but all live values were zero")
-
-        return FlowData(meas=meas, aux1=aux1, aux3=aux3, battery=battery)
+        buf = b"".join(chunks)
+        _LOGGER.debug("Flow collected %d bytes in first page", len(buf))
+        result = newest_record(buf)
+        if result is None:
+            raise UpdateFailed(
+                f"Connected and started the stream but decoded no records "
+                f"({len(buf)} bytes received)"
+            )
+        ts, channels = result
+        _LOGGER.debug("Flow newest record ts=%s channels=%s", ts, channels)
+        return FlowData(channels=channels, device_ts=ts, battery=battery)
