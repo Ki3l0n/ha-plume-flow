@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import struct
 
@@ -20,6 +20,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from homeassistant.util import dt as dt_util
+
 from .calibration import CALIBRATION
 from .const import (
     ACK_WAIT,
@@ -29,6 +31,7 @@ from .const import (
     CMD_READ_PAGE,
     DOMAIN,
     IDLE_GAP,
+    PAGE_ATTEMPTS,
     PAGE_TIMEOUT,
     RECORD_CHANNELS,
     TS_MAX,
@@ -108,6 +111,7 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             update_interval=timedelta(seconds=UPDATE_INTERVAL),
         )
         self.address = address
+        self.last_ok: datetime | None = None
 
     async def _async_update_data(self) -> FlowData:
         ble_device = bluetooth.async_ble_device_from_address(
@@ -155,17 +159,28 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             await client.start_notify(UUID_COMMAND, on_cmd)
             await client.start_notify(UUID_DATA, on_data)
 
-            await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
-            await wait_ack()
-            await client.write_gatt_char(UUID_COMMAND, CMD_PREPARE, response=True)
-            await wait_ack()
-            await client.write_gatt_char(UUID_COMMAND, CMD_READ_PAGE, response=True)
+            # The phone app can leave the device's log cursor exhausted, so the
+            # first page may come back empty. Re-run the sequence a few times.
+            for attempt in range(PAGE_ATTEMPTS):
+                chunks.clear()
+                await client.write_gatt_char(UUID_COMMAND, CMD_ACTIVATE, response=True)
+                await wait_ack()
+                await client.write_gatt_char(UUID_COMMAND, CMD_PREPARE, response=True)
+                await wait_ack()
+                await client.write_gatt_char(UUID_COMMAND, CMD_READ_PAGE, response=True)
 
-            deadline = loop.time() + PAGE_TIMEOUT
-            while loop.time() < deadline:
-                await asyncio.sleep(0.3)
-                if chunks and (loop.time() - last_data) > IDLE_GAP:
+                deadline = loop.time() + PAGE_TIMEOUT
+                while loop.time() < deadline:
+                    await asyncio.sleep(0.3)
+                    if chunks and (loop.time() - last_data) > IDLE_GAP:
+                        break
+
+                if newest_record(b"".join(chunks)) is not None:
                     break
+                _LOGGER.debug(
+                    "Flow: empty page on attempt %d/%d", attempt + 1, PAGE_ATTEMPTS
+                )
+                await asyncio.sleep(1.0)
 
             battery: int | None = None
             try:
@@ -191,4 +206,5 @@ class FlowCoordinator(DataUpdateCoordinator[FlowData]):
             )
         ts, channels = result
         _LOGGER.debug("Flow newest record ts=%s channels=%s", ts, channels)
+        self.last_ok = dt_util.utcnow()
         return FlowData(channels=channels, device_ts=ts, battery=battery)

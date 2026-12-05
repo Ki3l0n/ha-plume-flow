@@ -12,9 +12,9 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
     PERCENTAGE,
     EntityCategory,
+    UnitOfDensity,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
@@ -22,10 +22,12 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import FlowConfigEntry
-from .const import DOMAIN
+from homeassistant.util import dt as dt_util
+
+from .const import AVAILABLE_GRACE, DOMAIN
 from .coordinator import FlowCoordinator, FlowData
 
-UG = CONCENTRATION_MICROGRAMS_PER_CUBIC_METER
+UG = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,41 +102,64 @@ def _device_info(address: str) -> DeviceInfo:
     )
 
 
-class FlowValueSensor(CoordinatorEntity[FlowCoordinator], SensorEntity):
+class FlowBaseSensor(CoordinatorEntity[FlowCoordinator], SensorEntity):
     _attr_has_entity_name = True
 
+    def __init__(self, coordinator: FlowCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_device_info = _device_info(coordinator.address)
+
+    @property
+    def available(self) -> bool:
+        """Stay available through brief outages if we have a recent reading."""
+        if self.coordinator.data is None:
+            return False
+        if self.coordinator.last_update_success:
+            return True
+        last = self.coordinator.last_ok
+        if last is None:
+            return False
+        return (dt_util.utcnow() - last).total_seconds() < AVAILABLE_GRACE
+
+
+class FlowValueSensor(FlowBaseSensor):
     def __init__(self, coordinator: FlowCoordinator, description: FlowSensor) -> None:
         super().__init__(coordinator)
         self.entity_description = description
         self._attr_unique_id = f"{coordinator.address}_{description.key}"
-        self._attr_device_info = _device_info(coordinator.address)
 
     @property
     def native_value(self) -> float | int | None:
+        if self.coordinator.data is None:
+            return None
         return self.entity_description.getter(self.coordinator.data)
 
 
-class FlowRawSensor(CoordinatorEntity[FlowCoordinator], SensorEntity):
-    """Diagnostic sensor exposing every raw register float as attributes.
+class FlowRawSensor(FlowBaseSensor):
+    """Diagnostic sensor exposing every raw channel as attributes.
 
-    Use it to confirm which index maps to which pollutant: read the app's
-    live values and compare with the meas_0..meas_5 attributes here.
+    Use it to confirm the pollutant mapping: compare the app's live values
+    with channel_1..channel_4 here (1=NO2, 2=PM2.5, 3=VOC, 4=PM10).
     """
 
-    _attr_has_entity_name = True
-    _attr_name = "Raw registers"
+    _attr_name = "Raw channels"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:code-brackets"
 
     def __init__(self, coordinator: FlowCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.address}_raw"
-        self._attr_device_info = _device_info(coordinator.address)
 
     @property
-    def native_value(self) -> str:
-        return ",".join(f"{c}:{v}" for c,v in sorted(self.coordinator.data.channels.items()))
+    def native_value(self) -> str | None:
+        if self.coordinator.data is None:
+            return None
+        return ",".join(
+            f"{c}:{v}" for c, v in sorted(self.coordinator.data.channels.items())
+        )
 
     @property
-    def extra_state_attributes(self) -> dict[str, float]:
+    def extra_state_attributes(self) -> dict[str, float | int]:
+        if self.coordinator.data is None:
+            return {}
         return self.coordinator.data.raw_attributes()

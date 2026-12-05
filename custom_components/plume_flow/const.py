@@ -36,3 +36,7 @@ UPDATE_INTERVAL = 300
 ACK_WAIT = 4.0          # wait for each command ack
 PAGE_TIMEOUT = 15.0     # overall cap on collecting the first page
 IDLE_GAP = 1.5          # stop collecting once this long passes with no data
+PAGE_ATTEMPTS = 3       # retry the read sequence if the first page is empty
+# Keep showing the last reading through brief outages (app contention, a
+# missed poll) before marking sensors unavailable.
+AVAILABLE_GRACE = 1200  # seconds
