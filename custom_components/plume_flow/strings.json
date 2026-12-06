@@ -30,6 +30,19 @@
       },
       "voc": {
         "name": "VOC"
+      },
+      "aqi": {
+        "name": "Air quality index"
+      },
+      "air_quality": {
+        "name": "Air quality",
+        "state": {
+          "low": "Low",
+          "moderate": "Moderate",
+          "high": "High",
+          "very_high": "Very high",
+          "excessive": "Excessive"
+        }
       }
     }
   }

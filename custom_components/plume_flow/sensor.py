@@ -24,7 +24,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import FlowConfigEntry
 from homeassistant.util import dt as dt_util
 
-from .const import AVAILABLE_GRACE, DOMAIN
+from .const import AQI_CATEGORIES, AVAILABLE_GRACE, DOMAIN
 from .coordinator import FlowCoordinator, FlowData
 
 UG = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
@@ -78,6 +78,13 @@ SENSORS: tuple[FlowSensor, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         getter=lambda d: d.battery,
     ),
+    FlowSensor(
+        key="aqi",
+        translation_key="aqi",
+        device_class=SensorDeviceClass.AQI,
+        state_class=SensorStateClass.MEASUREMENT,
+        getter=lambda d: d.aqi(),
+    ),
 )
 
 
@@ -88,6 +95,7 @@ async def async_setup_entry(
     entities: list[SensorEntity] = [
         FlowValueSensor(coordinator, desc) for desc in SENSORS
     ]
+    entities.append(FlowCategorySensor(coordinator))
     entities.append(FlowRawSensor(coordinator))
     async_add_entities(entities)
 
@@ -133,6 +141,24 @@ class FlowValueSensor(FlowBaseSensor):
         if self.coordinator.data is None:
             return None
         return self.entity_description.getter(self.coordinator.data)
+
+
+class FlowCategorySensor(FlowBaseSensor):
+    """Overall air-quality band, like the app's Low/Moderate/High label."""
+
+    _attr_translation_key = "air_quality"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(AQI_CATEGORIES)
+
+    def __init__(self, coordinator: FlowCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.address}_air_quality"
+
+    @property
+    def native_value(self) -> str | None:
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.aqi_category()
 
 
 class FlowRawSensor(FlowBaseSensor):

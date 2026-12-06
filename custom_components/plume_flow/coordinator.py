@@ -25,6 +25,7 @@ from homeassistant.util import dt as dt_util
 from .calibration import CALIBRATION
 from .const import (
     ACK_WAIT,
+    AQI_BANDS,
     AUTH_KEY,
     CMD_ACTIVATE,
     CMD_PREPARE,
@@ -89,6 +90,20 @@ class FlowData:
         if cal is None:
             return None
         return cal.apply(self.channels)
+
+    def aqi(self) -> int | None:
+        vals = [self.pollutant(k) for k in ("pm25", "pm10", "no2", "voc")]
+        vals = [v for v in vals if v is not None]
+        return round(max(vals)) if vals else None
+
+    def aqi_category(self) -> str | None:
+        value = self.aqi()
+        if value is None:
+            return None
+        for threshold, name in AQI_BANDS:
+            if value <= threshold:
+                return name
+        return "excessive"
 
     def raw_attributes(self) -> dict[str, float | int]:
         attrs: dict[str, float | int] = {

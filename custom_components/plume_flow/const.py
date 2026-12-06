@@ -40,3 +40,8 @@ PAGE_ATTEMPTS = 3       # retry the read sequence if the first page is empty
 # Keep showing the last reading through brief outages (app contention, a
 # missed poll) before marking sensors unavailable.
 AVAILABLE_GRACE = 1200  # seconds
+
+# Plume AQI bands (from the app: Moderate <=50, High 51-100). The overall
+# AQI equals the max of the pollutant sub-indices.
+AQI_CATEGORIES = ("low", "moderate", "high", "very_high", "excessive")
+AQI_BANDS = ((20, "low"), (50, "moderate"), (100, "high"), (150, "very_high"))
